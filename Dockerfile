@@ -6,6 +6,6 @@ ENV OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MALLOC_ARENA_MAX=
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir numpy==2.5.5 lightgbm==4.7.0
-COPY predict.py features.py /app/
+COPY predict.py features.py features_x.py /app/
 COPY artifacts/ /app/artifacts/
 ENTRYPOINT ["python3", "-u", "/app/predict.py"]

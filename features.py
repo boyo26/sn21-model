@@ -105,6 +105,9 @@ def episode_features(ep):
     """ep = served episode: {episode_id, transition_key, payload, ...} or a bare payload."""
     p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
     tk = ep.get("transition_key") or ((p.get("action_bundle") or {}).get("bundle_summary") or {}).get("transition_key") or ""
+    # live baskets since ~11-13 carry SHARED_NEGATIVE_KEYWORD_* changes that never occur in the
+    # training data; map them to the nearest known type (live outcomes of both look alike)
+    tk = str(tk).replace("SHARED_NEGATIVE_KEYWORD", "NEGATIVE_KEYWORD")
     out = {}
     fam = str(tk).split(":")[0]
     out["tk_family"] = _cat(fam)
@@ -218,7 +221,8 @@ def episode_features(ep):
     out["entity_level"] = _cat(a0.get("entity_level"))
     for key in ("BUDGET_CHANGE", "NEGATIVE_KEYWORD_ADD", "KEYWORD_ADD", "AD_CREATE", "ASSET_CHANGE", "CRITERION_CHANGE",
                 "CAMPAIGN_PAUSE", "TARGET_VALUE_CHANGE", "KEYWORD_PAUSE", "AD_EDIT"):
-        out["n_" + key] = float(sum(1 for x in acts if x.get("type") == key))
+        out["n_" + key] = float(sum(1 for x in acts
+                                    if str(x.get("type") or "").replace("SHARED_NEGATIVE_KEYWORD", "NEGATIVE_KEYWORD") == key))
 
     # pre-window series of the changed campaign (+ derived efficiency)
     pw = p.get("pre_window") or {}
