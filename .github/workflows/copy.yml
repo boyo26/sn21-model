@@ -1,0 +1,20 @@
+# Copy a built image, byte for byte (same digest), to the public package ghcr.io/<owner>/sn21-miner.
+name: copy-public
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "sha256:... of ghcr.io/<owner>/sn21-model to publish"
+        required: true
+permissions:
+  contents: read
+  packages: write
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: imjasonh/setup-crane@v0.4
+      - name: copy
+        run: |
+          crane copy ghcr.io/${{ github.repository_owner }}/sn21-model@${{ inputs.digest }} ghcr.io/${{ github.repository_owner }}/sn21-miner:v2
+          echo "IMAGE $(crane digest ghcr.io/${{ github.repository_owner }}/sn21-miner:v2)"
