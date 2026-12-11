@@ -47,6 +47,29 @@ FALLBACK = {"cost_delta_pct": (-0.28, 0.0, 0.28), "conversions_delta_pct": (-0.3
             "efficiency_delta_pct": (-0.31, 0.0, 0.31)}
 
 
+SMALL_E_MAX = 3.0  # rule 4: fewer than 3 conversions expected -> no conversion result, count score instead
+
+
+def small_rate(ep):
+    """Expected conversions per day after the change, as the operator computes it for rule 4: the changed campaign's
+    conversions over the last 28 pre-window days, averaged over the days with impressions (E = rate x horizon).
+    Reproduces the null conversion labels of v7+v8 exactly (33,804 of 33,804). None when it cannot be computed."""
+    try:
+        p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+        camps = (p.get("pre_window") or {}).get("campaigns") or {}
+        if not isinstance(camps, dict) or len(camps) != 1:
+            return None
+        c = next(iter(camps.values()))
+        conv = list(c.get("conversions") or [])[-28:]
+        imp = list(c.get("impressions") or [])[-28:]
+        if not conv or len(conv) != len(imp):
+            return None
+        n = sum(1 for x in imp if float(x or 0) > 0)
+        return sum(float(x or 0) for x in conv) / n if n else 0.0
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def horizons_of(ep):
     p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
     hs = ((p.get("episode_metadata") or {}).get("outcome_horizons_days")) or []
@@ -108,7 +131,7 @@ def predict_matrix(X):
 
 def flush(batch, out):
     rows, owners = [], []
-    for i, (ep, hs, feats) in enumerate(batch):
+    for i, (ep, hs, feats, rate) in enumerate(batch):
         if feats is None:
             continue
         base = [float(feats.get(f, float("nan"))) for f in FEAT]
@@ -125,13 +148,19 @@ def flush(batch, out):
                 got[(i, h)] = {m: [float(pm[m][0][j]), float(pm[m][1][j]), float(pm[m][2][j])] for m in METRICS}
         except Exception:  # noqa: BLE001
             got = {}
-    for i, (ep, hs, feats) in enumerate(batch):
+    for i, (ep, hs, feats, rate) in enumerate(batch):
         hz = {}
         for h in hs:
             trios = got.get((i, h))
             if trios is None or not all(all(x == x for x in t) for t in trios.values()):
                 trios = {m: list(FALLBACK[m]) for m in METRICS}
-            hz[str(h)] = block(trios)
+            b = block(trios)
+            # Small campaign (0 < E < 3): no conversion result is measured; a conversions forecast would only add the
+            # count score (half the entry) - leave it out so the result keeps its cost score (SN21_SCORING.md,
+            # "Small campaigns: conversions as a count": a result with no conversions forecast keeps its score).
+            if rate is not None and 0.0 < rate * h < SMALL_E_MAX:
+                b.pop("conversions_delta_pct", None)
+            hz[str(h)] = b
         out.write(json.dumps({"episode_id": ep.get("episode_id"), "horizons": hz}) + "\n")
     out.flush()
 
@@ -161,7 +190,7 @@ def main():
                 pass
         except Exception:  # noqa: BLE001
             feats = None
-        batch.append(({"episode_id": ep.get("episode_id")}, hs, feats))
+        batch.append(({"episode_id": ep.get("episode_id")}, hs, feats, small_rate(ep)))
         if len(batch) >= BATCH:
             flush(batch, out)
             batch = []
