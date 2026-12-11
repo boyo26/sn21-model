@@ -6,6 +6,10 @@ on:
       digest:
         description: "sha256:... of ghcr.io/<owner>/sn21-model to publish"
         required: true
+      tag:
+        description: "tag in the public package (a new tag keeps older tags on the digests they point to)"
+        required: false
+        default: "v3"
 permissions:
   contents: read
   packages: write
@@ -16,5 +20,5 @@ jobs:
       - uses: imjasonh/setup-crane@v0.4
       - name: copy
         run: |
-          crane copy ghcr.io/${{ github.repository_owner }}/sn21-model@${{ inputs.digest }} ghcr.io/${{ github.repository_owner }}/sn21-miner:v2
-          echo "IMAGE $(crane digest ghcr.io/${{ github.repository_owner }}/sn21-miner:v2)"
+          crane copy ghcr.io/${{ github.repository_owner }}/sn21-model@${{ inputs.digest }} ghcr.io/${{ github.repository_owner }}/sn21-miner:${{ inputs.tag }}
+          echo "IMAGE $(crane digest ghcr.io/${{ github.repository_owner }}/sn21-miner:${{ inputs.tag }})"

@@ -231,11 +231,12 @@
  ],
  "categorical": [],
  "featsrc": "v7x",
- "rows": 139593,
+ "rows": 155451,
  "sets": [
   "v5x",
   "v6x",
-  "v7x"
+  "v7x",
+  "v8x"
  ],
  "clip": [
   -1.0,
