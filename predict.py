@@ -2,6 +2,8 @@
 
 Blend of a plain and a scale-weighted quantile model, gated by the predicted size of the change, plus a goal-aware
 efficiency median and a direction classifier (settings in artifacts/meta.json, tuned offline on a holdout set).
+Small campaigns (fewer than 3 conversions expected): a count bet on the conversions forecast where it pays
+(artifacts/countbet), else no conversions forecast; campaign pauses always get one (measured on the whole account).
 No network, deterministic, streams in small batches. Any episode that fails feature building gets a safe fallback
 prediction (never an abstention, which costs a full-weight zero).
 """
@@ -70,6 +72,119 @@ def small_rate(ep):
         return None
 
 
+def is_pause(ep):
+    """CAMPAIGN_PAUSE is measured on the whole account from BD-2026-11-06 (SN21_SCORING.md, "Campaign pauses"), so the
+    changed campaign's own expected count does not say whether conversions are measured: always send the forecast."""
+    try:
+        tk = ep.get("transition_key")
+        if not tk:
+            p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+            tk = (((p.get("action_bundle") or {}).get("bundle_summary") or {}).get("transition_key"))
+        return str(tk or "").startswith("CAMPAIGN_PAUSE")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---- small-campaign count bets ("Small campaigns: conversions as a count") -----------------------------------------
+# On a small result (0 < E < 3) the entry is S/2 + C/2 when a conversions forecast is sent and S when it is left out.
+# C = D(y,E) / (D(y,mu) + D(y,E)), mu = E (1 + p50), D = Poisson deviance; in r = y/E units E cancels.
+# countbet/: P(y = 0) and quantiles of log r (y > 0), learned from the pre-window days of the training episodes.
+# Send the p50 with the best expected C only when that beats the expected S by a margin; else leave it out.
+CB_DIR = os.path.join(ART, "countbet")
+try:
+    CB_META = json.load(open(os.path.join(CB_DIR, "meta.json")))
+    CB_P0 = lgb.Booster(model_file=os.path.join(CB_DIR, "p0.txt"))
+    CB_LR = [lgb.Booster(model_file=os.path.join(CB_DIR, f"lr_q{int(round(q * 100)):02d}.txt")) for q in CB_META["qs"]]
+    CB_GRID = np.array(CB_META["grid"], dtype=np.float64)
+    CB_SHAT = {int(k): float(v) for k, v in CB_META["s_hat"].items()}
+    CB_MARGIN = {int(k): float(v) for k, v in CB_META["margin"].items()}
+    # no bet near the rule-4 line: conversions credited late can lift the scorer's E to 3 or more (then the
+    # conversions result IS measured and a count bet would be scored as a forecast)
+    CB_EMAX = float(CB_META.get("e_max_bet", 3.0))
+except Exception:  # noqa: BLE001
+    CB_META = None  # no count models: leave the conversions forecast out on every small result
+
+
+def small_feats(ep):
+    """Count-bet features from the changed campaign's pre-window days (the same maths as training, at the change)."""
+    try:
+        p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+        camps = (p.get("pre_window") or {}).get("campaigns") or {}
+        if not isinstance(camps, dict) or len(camps) != 1:
+            return None
+        c = next(iter(camps.values()))
+        conv = np.array([float(x or 0) for x in (c.get("conversions") or [])])
+        imp = np.array([float(x or 0) for x in (c.get("impressions") or [])])
+        clicks = np.array([float(x or 0) for x in (c.get("clicks") or [])])
+        cost = np.array([float(x or 0) for x in (c.get("cost_micros") or [])])
+        t = len(conv)
+        if t < 28 or len(imp) != t or len(clicks) != t or len(cost) != t:
+            return None
+        c28, i28 = conv[t - 28:t], imp[t - 28:t]
+        n28 = int(np.sum(i28 > 0))
+        if n28 == 0:
+            return None
+        k28 = float(np.sum(c28))
+        c7, i7 = conv[t - 7:t], imp[t - 7:t]
+        c14 = conv[t - 14:t]
+        nz = np.where(conv[:t] > 0)[0]
+        cl28, co28 = float(np.sum(clicks[t - 28:t])), float(np.sum(cost[t - 28:t])) / 1e6
+        return dict(
+            rate=k28 / n28, k28=k28, n28=n28, act_frac=n28 / 28.0,
+            k7=float(np.sum(c7)), n7=int(np.sum(i7 > 0)), k14=float(np.sum(c14)),
+            cd28=int(np.sum(c28 > 0)), cd7=int(np.sum(c7 > 0)), cd14=int(np.sum(c14 > 0)),
+            dsl=float(t - 1 - nz[-1]) if len(nz) else float(t + 30),
+            frac_conv=float(np.any((c28 > 0) & (np.abs(c28 - np.round(c28)) > 1e-6))),
+            max_day=float(np.max(c28)),
+            clicks28=cl28, cost28=co28, cvr28=k28 / cl28 if cl28 > 0 else np.nan,
+            clicks_trend=float(np.sum(clicks[t - 7:t])) * 4 / cl28 if cl28 > 0 else np.nan,
+            cost_trend=float(np.sum(cost[t - 7:t])) / 1e6 * 4 / co28 if co28 > 0 else np.nan,
+            imp_trend=float(np.sum(imp[t - 7:t])) * 4 / max(float(np.sum(i28)), 1.0),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _dev(r, a):
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(r > 0, r * np.log(np.where(r > 0, r, 1.0) / np.where(a > 0, a, 1e-300)), 0.0)
+    return 2.0 * (t - (r - a))
+
+
+def _cscore(r, p50):
+    a = np.maximum(0.0, 1.0 + p50)
+    d1 = _dev(r, np.ones_like(r))
+    da = _dev(r, a)
+    tot = d1 + da
+    return np.where(tot == 0, 0.5, d1 / np.where(tot == 0, 1.0, tot))
+
+
+def count_bets(rows):
+    """rows: [(h, small_feats)] of small results -> p50 to send for each, or None = leave the conversions forecast out."""
+    if CB_META is None or not rows:
+        return [None] * len(rows)
+    try:
+        X = np.array([[float(h) if f == "h" else (fe["rate"] * h if f == "E" else float(fe.get(f, np.nan)))
+                       for f in CB_META["feat"]] for h, fe in rows], dtype=np.float64)
+        p0 = CB_P0.predict(X, num_threads=1)
+        rs = np.exp(np.sort(np.column_stack([m.predict(X, num_threads=1) for m in CB_LR]), axis=1))
+        ec = np.empty((len(rows), len(CB_GRID)))
+        for j, g in enumerate(CB_GRID):
+            c0 = 1.0 / (1.0 + max(0.0, 1.0 + g))
+            ec[:, j] = p0 * c0 + (1 - p0) * _cscore(rs, np.full(rs.shape, g)).mean(axis=1)
+        jb = np.argmax(ec, axis=1)
+        best = ec[np.arange(len(jb)), jb]
+        out = []
+        for k, (h, _fe) in enumerate(rows):
+            m, s = CB_MARGIN.get(int(h)), CB_SHAT.get(int(h))
+            ok = (m is not None and s is not None and np.isfinite(best[k]) and best[k] > s + m
+                  and _fe["rate"] * h < CB_EMAX)
+            out.append(float(CB_GRID[jb[k]]) if ok else None)
+        return out
+    except Exception:  # noqa: BLE001
+        return [None] * len(rows)
+
+
 def horizons_of(ep):
     p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
     hs = ((p.get("episode_metadata") or {}).get("outcome_horizons_days")) or []
@@ -131,7 +246,7 @@ def predict_matrix(X):
 
 def flush(batch, out):
     rows, owners = [], []
-    for i, (ep, hs, feats, rate) in enumerate(batch):
+    for i, (ep, hs, feats, rate, _sfe, _pause) in enumerate(batch):
         if feats is None:
             continue
         base = [float(feats.get(f, float("nan"))) for f in FEAT]
@@ -148,18 +263,29 @@ def flush(batch, out):
                 got[(i, h)] = {m: [float(pm[m][0][j]), float(pm[m][1][j]), float(pm[m][2][j])] for m in METRICS}
         except Exception:  # noqa: BLE001
             got = {}
-    for i, (ep, hs, feats, rate) in enumerate(batch):
+    small = [(i, h) for i, (ep, hs, feats, rate, sfe, pause) in enumerate(batch) for h in hs
+             if rate is not None and 0.0 < rate * h < SMALL_E_MAX and not pause and sfe is not None]
+    bets = dict(zip(small, count_bets([(h, batch[i][4]) for i, h in small])))
+    for i, (ep, hs, feats, rate, sfe, pause) in enumerate(batch):
         hz = {}
         for h in hs:
             trios = got.get((i, h))
             if trios is None or not all(all(x == x for x in t) for t in trios.values()):
                 trios = {m: list(FALLBACK[m]) for m in METRICS}
             b = block(trios)
-            # Small campaign (0 < E < 3): no conversion result is measured; a conversions forecast would only add the
-            # count score (half the entry) - leave it out so the result keeps its cost score (SN21_SCORING.md,
-            # "Small campaigns: conversions as a count": a result with no conversions forecast keeps its score).
-            if rate is not None and 0.0 < rate * h < SMALL_E_MAX:
-                b.pop("conversions_delta_pct", None)
+            # Small campaign (0 < E < 3): no conversion result is measured; the conversions forecast is scored only as
+            # a count (half the entry). Send the count bet when it pays, else leave the forecast out so the result
+            # keeps its cost score (SN21_SCORING.md, "Small campaigns: conversions as a count"). A pause is measured
+            # on the whole account, so its forecast is always sent.
+            if rate is not None and 0.0 < rate * h < SMALL_E_MAX and not pause:
+                g = bets.get((i, h))
+                if g is None:
+                    b.pop("conversions_delta_pct", None)
+                else:
+                    cb = b["conversions_delta_pct"]
+                    cb["p50"] = round(g, 6)
+                    cb["p10"] = min(cb["p10"], cb["p50"])
+                    cb["p90"] = max(cb["p90"], cb["p50"])
             hz[str(h)] = b
         out.write(json.dumps({"episode_id": ep.get("episode_id"), "horizons": hz}) + "\n")
     out.flush()
@@ -190,7 +316,7 @@ def main():
                 pass
         except Exception:  # noqa: BLE001
             feats = None
-        batch.append(({"episode_id": ep.get("episode_id")}, hs, feats, small_rate(ep)))
+        batch.append(({"episode_id": ep.get("episode_id")}, hs, feats, small_rate(ep), small_feats(ep), is_pause(ep)))
         if len(batch) >= BATCH:
             flush(batch, out)
             batch = []
