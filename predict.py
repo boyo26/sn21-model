@@ -1,7 +1,8 @@
-"""SN21 miner model v2 entrypoint: episodes (NDJSON) on stdin -> predictions (NDJSON) on stdout.
+"""SN21 miner model v6 entrypoint: episodes (NDJSON) on stdin -> predictions (NDJSON) on stdout.
 
-Blend of a plain and a scale-weighted quantile model, gated by the predicted size of the change, plus a goal-aware
-efficiency median and a direction classifier (settings in artifacts/meta.json, tuned offline on a holdout set).
+Quantile trees (plain and scale-weighted), neural nets trained on the entry score itself (nnp.py, artifacts/nets) and a
+small net that combines them under the same score. If the nets cannot run, the trees alone answer (hand-set blend,
+artifacts/meta.json).
 Small campaigns (fewer than 3 conversions expected): a count bet on the conversions forecast where it pays
 (artifacts/countbet), else no conversions forecast; campaign pauses always get one (measured on the whole account).
 No network, deterministic, streams in small batches. Any episode that fails feature building gets a safe fallback
@@ -14,6 +15,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import json  # noqa: E402
 import sys  # noqa: E402
+from datetime import date  # noqa: E402
 
 import lightgbm as lgb  # noqa: E402
 import numpy as np  # noqa: E402
@@ -22,6 +24,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from features import episode_features  # noqa: E402
 from features_x import extra_features  # noqa: E402
+from nnp import Nets  # noqa: E402
+from season import calendar, put_back  # noqa: E402
 
 ART = os.environ.get("SN21_ART", os.path.join(HERE, "artifacts"))
 META = json.load(open(os.path.join(ART, "meta.json")))
@@ -48,6 +52,13 @@ BATCH = 256
 FALLBACK = {"cost_delta_pct": (-0.28, 0.0, 0.28), "conversions_delta_pct": (-0.36, 0.0, 0.36),
             "efficiency_delta_pct": (-0.31, 0.0, 0.31)}
 
+
+try:
+    NETS = Nets(os.path.join(ART, "nets"))
+except Exception:  # noqa: BLE001
+    NETS = None  # trees alone
+PZ = META.get("pause") or {}
+CAL = META.get("calendar") or {}
 
 SMALL_E_MAX = 3.0  # rule 4: fewer than 3 conversions expected -> no conversion result, count score instead
 
@@ -160,14 +171,16 @@ def _cscore(r, p50):
 
 
 def count_bets(rows):
-    """rows: [(h, small_feats)] of small results -> p50 to send for each, or None = leave the conversions forecast out."""
+    """rows: [(h, small_feats, kept)] of small results -> p50 to send for each, or None = leave the conversions forecast out.
+    kept = share of normal conversions in the result window (holiday calendar): the models see the lower expected level."""
     if CB_META is None or not rows:
         return [None] * len(rows)
     try:
-        X = np.array([[float(h) if f == "h" else (fe["rate"] * h if f == "E" else float(fe.get(f, np.nan)))
-                       for f in CB_META["feat"]] for h, fe in rows], dtype=np.float64)
+        lv = {"rate", "k28", "k7", "k14"}
+        X = np.array([[float(h) if f == "h" else (fe["rate"] * h * kv if f == "E" else float(fe.get(f, np.nan)) * (kv if f in lv else 1.0))
+                       for f in CB_META["feat"]] for h, fe, kv in rows], dtype=np.float64)
         p0 = CB_P0.predict(X, num_threads=1)
-        rs = np.exp(np.sort(np.column_stack([m.predict(X, num_threads=1) for m in CB_LR]), axis=1))
+        rs = np.exp(np.sort(np.column_stack([m.predict(X, num_threads=1) for m in CB_LR]), axis=1)) * np.array([[r[2]] for r in rows])
         ec = np.empty((len(rows), len(CB_GRID)))
         for j, g in enumerate(CB_GRID):
             c0 = 1.0 / (1.0 + max(0.0, 1.0 + g))
@@ -175,7 +188,7 @@ def count_bets(rows):
         jb = np.argmax(ec, axis=1)
         best = ec[np.arange(len(jb)), jb]
         out = []
-        for k, (h, _fe) in enumerate(rows):
+        for k, (h, _fe, _kv) in enumerate(rows):
             m, s = CB_MARGIN.get(int(h)), CB_SHAT.get(int(h))
             ok = (m is not None and s is not None and np.isfinite(best[k]) and best[k] > s + m
                   and _fe["rate"] * h < CB_EMAX)
@@ -206,10 +219,93 @@ def block(trios):
     return b
 
 
-def predict_matrix(X):
-    """Rows of features -> {metric: (p10, p50, p90) arrays}. Same maths as tune_post3.build()."""
+def series60(ep):
+    """Last 60 days of the changed campaign (cost, conversions, value, clicks, impressions) and the weekday code."""
+    p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+    camps = (p.get("pre_window") or {}).get("campaigns") or {}
+    c = next(iter(camps.values()))
+    S = np.zeros((60, 5))
+    for j, (k, div) in enumerate((("cost_micros", 1e6), ("conversions", 1.0), ("conversion_value_micros", 1e6),
+                                  ("clicks", 1.0), ("impressions", 1.0))):
+        a = [0.0 if x is None else float(x) / div for x in (c.get(k) or [])][-60:]
+        if a:
+            S[60 - len(a):, j] = a
+    S = np.where(np.isfinite(S), S, 0.0)
+    di = p.get("date_index") or (p.get("pre_window") or {}).get("date_index") or []
+    if di:
+        wd = date.fromisoformat(str(di[-1])[:10]).toordinal() % 7
+    else:
+        ws = str((p.get("episode_metadata") or {}).get("action_window_start") or "")
+        wd = (date.fromisoformat(ws[:10]).toordinal() - 1) % 7
+    return S, wd
+
+
+def pause_shares(ep):
+    """Share of the account's spend and conversions held by the paused campaign (blast_radius of the pause action)."""
+    try:
+        p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+        for a in (p.get("action_bundle") or {}).get("actions") or []:
+            if a.get("type") == "CAMPAIGN_PAUSE":
+                b = a.get("blast_radius") or {}
+                sc, cc = b.get("spend_contribution"), b.get("conversion_contribution")
+                if sc is None or b.get("is_default"):
+                    return None
+                return (min(max(float(sc), 0.0), 1.0), min(max(float(cc if cc is not None else sc), 0.0), 1.0))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def pause_adjust(t, h, shares):
+    """CAMPAIGN_PAUSE is measured on the whole account: steadier than one campaign (narrower ranges), and spend and
+    conversions fall by about the paused campaign's share of them. t: {metric: [p10, p50, p90]}."""
+    if not PZ:
+        return t
+    k = str(min((7, 14, 28), key=lambda x: abs(x - h)))
+    out = {}
+    for m in METRICS:
+        lo, mid, hi = t[m]
+        c = PZ["const"][k][m]
+        a, w = PZ["mix"][m], PZ["width"][m]
+        nm = (1 - a) * mid + a * c[1]
+        lo2 = nm - w * ((1 - a) * (mid - lo) + a * (c[1] - c[0]))
+        hi2 = nm + w * ((1 - a) * (hi - mid) + a * (c[2] - c[1]))
+        out[m] = [lo2, nm, hi2]
+    if shares is not None and PZ.get("e", 0) > 0:
+        fs, fc = 1 - PZ["e"] * (shares[0] - PZ["s0"]), 1 - PZ["e"] * (shares[1] - PZ["c0"])
+        f = {METRICS[0]: fs, METRICS[1]: fc, METRICS[2]: min(max(fs / max(fc, 0.2), 0.5), 2.0)}
+        out = {m: [(1 + x) * f[m] - 1 for x in out[m]] for m in METRICS}
+        # the more the account leaned on this campaign, the wider the range (it may also be switched on again)
+        for m, sh in zip(METRICS, (shares[0], shares[1], max(shares))):
+            out[m][0] -= PZ["lo"][m] * sh
+            out[m][2] += PZ["hi"][m] * sh
+    return {m: [min(max(x, -1.0), 4.0) for x in sorted(v)] for m, v in out.items()}
+
+
+def tree_outputs(X):
     P = {k: b.predict(X, num_threads=1) for k, b in PLAIN.items()}
-    N = {k: np.mean([nv[k].predict(X, num_threads=1) for nv in NORM], axis=0) for k in PLAIN}
+    NV = {k: np.stack([nv[k].predict(X, num_threads=1) for nv in NORM]) for k in PLAIN}  # variants x rows
+    return P, NV, GOAL.predict(X, num_threads=1), SIGN.predict(X, num_threads=1)
+
+
+def combined(tr, n, XN, S, wd, small, pause):
+    """All models together; rows of the trees are n episodes x (7, 14, 28)."""
+    P, NV, g, sp = tr
+    tP = np.stack([np.stack([P[(m, q)] for q in QS], 1) for m in METRICS], 1).reshape(n, 3, 3, 3)
+    tV = np.stack([np.stack([NV[(m, q)] for q in QS], -1) for m in METRICS], -2)  # variants x rows x metrics x 3
+    tV = np.moveaxis(tV, 0, 1).reshape(n, 3, -1, 3, 3)
+    goal = (P[(METRICS[2], 50)] + g).reshape(n, 3)
+    XN = XN.astype(np.float32)
+    A = NETS.combine(tP, tV, goal, sp.reshape(n, 3, 3), NETS.nets_out(XN, S, wd), XN[:, NETS.ridx], small, pause)
+    m = A[..., 2, 1]  # a flat efficiency guess pays only when the truth is flat
+    A[..., 2, 1] = np.where(np.abs(m) < 0.0055, np.where(m >= 0, 0.006, -0.006), m)
+    return np.clip(np.sort(A, -1), -1.0, 4.0)
+
+
+def predict_matrix(X, tr=None):
+    """Trees alone: rows of features -> {metric: (p10, p50, p90) arrays}. Same maths as tune_post3.build()."""
+    P, NV, G_, SG = tr if tr is not None else tree_outputs(X)
+    N = {k: np.mean(v, axis=0) for k, v in NV.items()}
     sh = np.mean([np.mean([np.abs(P[(m, q)]) for q in QS], axis=0) for m in METRICS], axis=0)
     if POST.get("gs", "absq") == "absq":
         sig = np.log(np.maximum(sh, 1e-3))
@@ -226,11 +322,11 @@ def predict_matrix(X):
             alpha = np.full(len(sig), min(1.0, max(0.0, c)))
         q10, q50, q90 = (alpha * N[(m, q)] + (1 - alpha) * P[(m, q)] for q in QS)
         if m == METRICS[2]:
-            goal = P[(m, 50)] + GOAL.predict(X, num_threads=1)
+            goal = P[(m, 50)] + G_
             p50 = (1 - POST["a"]) * q50 + POST["a"] * goal
             if POST["fix"]:
                 pr = (np.mean([b.predict(X, num_threads=1) for b in SIGN_V], axis=0) if SIGN_V
-                      else SIGN.predict(X, num_threads=1))
+                      else SG)
                 sgn = np.where(pr[:, 2] >= pr[:, 0], 1.0, -1.0)
                 flat_best = 0.5 * pr[:, 1] > np.maximum(pr[:, 0], pr[:, 2])
                 p50 = np.where((np.abs(p50) < 0.005) & ~flat_best, sgn * 0.006, p50)
@@ -245,28 +341,56 @@ def predict_matrix(X):
 
 
 def flush(batch, out):
-    rows, owners = [], []
-    for i, (ep, hs, feats, rate, _sfe, _pause) in enumerate(batch):
+    rows, own = [], []
+    for i, (ep, hs, feats, rate, _sfe, _pause, _ser, _shr, _cal, _bas) in enumerate(batch):
         if feats is None:
             continue
         base = [float(feats.get(f, float("nan"))) for f in FEAT]
-        for h in hs:
+        for h in BASE_H:
             r = list(base)
-            r[HIDX] = float(min(h, 28))
+            r[HIDX] = float(h)
             rows.append(r)
-            owners.append((i, h))
+        own.append(i)
     got = {}
     if rows:
         try:
-            pm = predict_matrix(np.array(rows, dtype=np.float64))
-            for j, (i, h) in enumerate(owners):
-                got[(i, h)] = {m: [float(pm[m][0][j]), float(pm[m][1][j]), float(pm[m][2][j])] for m in METRICS}
+            X = np.array(rows, dtype=np.float64)
+            tr = tree_outputs(X)
+            pm = predict_matrix(X, tr)
+            A = np.stack([np.stack([pm[m][q] for q in range(3)], 1) for m in METRICS], 1).reshape(len(own), 3, 3, 3)
+            # pauses stay with the trees: the training labels measure the paused campaign, live results the whole account
+            ok = [k for k, i in enumerate(own) if batch[i][6] is not None and not batch[i][5]] if NETS is not None else []
+            if ok:
+                try:
+                    sel = np.array(ok)
+                    idx = (sel[:, None] * 3 + np.arange(3)).reshape(-1)
+                    sub = ({k: v[idx] for k, v in tr[0].items()}, {k: v[:, idx] for k, v in tr[1].items()}, tr[2][idx], tr[3][idx])
+                    bi = [batch[own[k]] for k in ok]
+                    XN = np.array([[float(b[2].get(c, float("nan"))) if b[2].get(c) is not None else float("nan")
+                                    for c in NETS.cols] for b in bi])
+                    E = np.array([[(b[3] * h if b[3] is not None else np.nan) for h in BASE_H] for b in bi], dtype=np.float64)
+                    small = np.where(np.isnan(E) | (E < SMALL_E_MAX), 1.0, 0.0)
+                    R = combined(sub, len(ok), XN, np.stack([b[6][0] for b in bi]), np.array([b[6][1] for b in bi]), small,
+                                 np.array([bool(b[5]) for b in bi]))
+                    good = np.isfinite(R).all(axis=(1, 2, 3))
+                    A[sel[good]] = R[good]
+                except Exception:  # noqa: BLE001
+                    pass
+            for k, i in enumerate(own):
+                for h in batch[i][1]:
+                    hi = BASE_H.index(h) if h in BASE_H else int(np.argmin([abs(h - x) for x in BASE_H]))
+                    t = {m: [float(x) for x in A[k, hi, j]] for j, m in enumerate(METRICS)}
+                    if batch[i][5]:
+                        t = pause_adjust(t, h, batch[i][7])
+                    if h in batch[i][8]:
+                        t = put_back(t, batch[i][8][h], batch[i][9], CAL.get("widen", 0.0))
+                    got[(i, h)] = t
         except Exception:  # noqa: BLE001
             got = {}
-    small = [(i, h) for i, (ep, hs, feats, rate, sfe, pause) in enumerate(batch) for h in hs
+    small = [(i, h) for i, (ep, hs, feats, rate, sfe, pause, _s, _p, _c, _b) in enumerate(batch) for h in hs
              if rate is not None and 0.0 < rate * h < SMALL_E_MAX and not pause and sfe is not None]
-    bets = dict(zip(small, count_bets([(h, batch[i][4]) for i, h in small])))
-    for i, (ep, hs, feats, rate, sfe, pause) in enumerate(batch):
+    bets = dict(zip(small, count_bets([(h, batch[i][4], batch[i][8].get(h, (1.0, 1.0))[1]) for i, h in small])))
+    for i, (ep, hs, feats, rate, sfe, pause, _ser, _shr, _cal, _bas) in enumerate(batch):
         hz = {}
         for h in hs:
             trios = got.get((i, h))
@@ -308,6 +432,11 @@ def main():
             hs = horizons_of(ep)
         except Exception:  # noqa: BLE001
             hs = list(BASE_H)
+        raw, cal = ep, {}
+        try:
+            ep, cal = calendar(raw, float(CAL.get("strength", 0.0)), hs)
+        except Exception:  # noqa: BLE001
+            ep, cal = raw, {}
         try:
             feats = episode_features(ep)
             try:
@@ -316,7 +445,16 @@ def main():
                 pass
         except Exception:  # noqa: BLE001
             feats = None
-        batch.append(({"episode_id": ep.get("episode_id")}, hs, feats, small_rate(ep), small_feats(ep), is_pause(ep)))
+        try:
+            ser = series60(ep)
+        except Exception:  # noqa: BLE001
+            ser = None
+        pz = is_pause(ep)
+        st = ((ep.get("payload") if isinstance(ep.get("payload"), dict) else ep).get("account_state") or {})
+        basis = (st.get("goal_basis") or {}).get("basis") if isinstance(st, dict) else None
+        # the operator counts expected conversions on the days as they were (raw), not on the holiday-free series
+        batch.append(({"episode_id": raw.get("episode_id")}, hs, feats, small_rate(raw), small_feats(raw), pz, ser,
+                      pause_shares(raw) if pz else None, cal, basis))
         if len(batch) >= BATCH:
             flush(batch, out)
             batch = []
