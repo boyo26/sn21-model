@@ -83,6 +83,41 @@ def small_rate(ep):
         return None
 
 
+# ---- budget bundles: a COMPOSITE bundle that carries a budget amount is read as a plain budget change ---------------
+# features.py blanks every per-action field on COMPOSITE rows, which drops the budget amount (the main cost signal).
+def _bud_bucket(x):
+    if x >= 0.30:
+        return "up_large"
+    if x >= 0.05:
+        return "up"
+    if x > -0.05:
+        return "flat"
+    if x > -0.30:
+        return "down"
+    return "down_large"
+
+
+def rekey_budget(ep):
+    try:
+        p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+        tk = ep.get("transition_key") or (((p.get("action_bundle") or {}).get("bundle_summary") or {}).get("transition_key")) or ""
+        if not str(tk).startswith("COMPOSITE:"):
+            return ep
+        bp = bn = 0.0
+        for a in (p.get("action_bundle") or {}).get("actions") or []:
+            m = a.get("magnitude") or {}
+            if a.get("type") == "BUDGET_CHANGE" and m.get("previous_amount_micros") and m.get("new_amount_micros"):
+                bp += float(m["previous_amount_micros"])
+                bn += float(m["new_amount_micros"])
+        if not (bp > 0 and bn > 0):
+            return ep
+        ep2 = dict(ep)
+        ep2["transition_key"] = "BUDGET:" + _bud_bucket(bn / bp - 1)
+        return ep2
+    except Exception:  # noqa: BLE001
+        return ep
+
+
 def is_pause(ep):
     """CAMPAIGN_PAUSE is measured on the whole account from BD-2026-11-06 (SN21_SCORING.md, "Campaign pauses"), so the
     changed campaign's own expected count does not say whether conversions are measured: always send the forecast."""
@@ -428,6 +463,7 @@ def main():
             continue
         if not isinstance(ep, dict) or ep.get("episode_id") is None:
             continue
+        ep = rekey_budget(ep)
         try:
             hs = horizons_of(ep)
         except Exception:  # noqa: BLE001
