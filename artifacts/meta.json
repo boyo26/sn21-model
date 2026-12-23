@@ -244,11 +244,11 @@
   4.0
  ],
  "variants": [
-  "base",
   "p05",
-  "rec30",
-  "hpA",
-  "clip"
+  "rec60",
+  "clip",
+  "hpB",
+  "lr2"
  ],
  "post": {
   "gs": "absq",
@@ -271,6 +271,7 @@
   "s_conversions_delta_pct": 1.1
  },
  "med": 0.4887725464136423,
+ "seed": 23,
  "pause": {
   "const": {
    "7": {
