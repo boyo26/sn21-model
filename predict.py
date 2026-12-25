@@ -5,6 +5,7 @@ small net that combines them under the same score. If the nets cannot run, the t
 artifacts/meta.json).
 Two complete model sets answer and their average is sent: artifacts/ reads a combined change as one block, artifacts_f/ reads
 every action inside it (features_f.py). If the second set cannot run, the first one answers alone.
+With a file artifacts_f/answers_alone the second set answers by itself and the first one is only the safety net.
 Small campaigns (fewer than 3 conversions expected): a count bet on the conversions forecast where it pays
 (artifacts/countbet), else no conversions forecast; campaign pauses always get one (measured on the whole account).
 No network, deterministic, streams in small batches. Any episode that fails feature building gets a safe fallback
@@ -77,6 +78,7 @@ class View:
         self.norm = [{(m, q): ld(f"norm_{v}/{m}_q{q}.txt") for m in METRICS for q in QS} for v in meta["variants"]]
         self.goal, self.sign = ld("goal600.txt"), ld("sign.txt")
         self.nets = Nets(os.path.join(d, "nets"))
+        self.alone = os.path.exists(os.path.join(d, "answers_alone"))
 
     def trees(self, X):
         P = {k: b.predict(X, num_threads=1) for k, b in self.plain.items()}
@@ -461,7 +463,7 @@ def flush(batch, out):
                         try:
                             R2 = second([b[10] for b in bi], ser, wd, small, pz)
                             g2 = np.isfinite(R2).all(axis=(1, 2, 3))
-                            R[g2] = 0.5 * (R[g2] + R2[g2])
+                            R[g2] = R2[g2] if VIEW.alone else 0.5 * (R[g2] + R2[g2])
                         except Exception:  # noqa: BLE001
                             pass
                     R = finish(R)
