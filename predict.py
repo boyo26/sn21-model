@@ -3,6 +3,8 @@
 Quantile trees (plain and scale-weighted), neural nets trained on the entry score itself (nnp.py, artifacts/nets) and a
 small net that combines them under the same score. If the nets cannot run, the trees alone answer (hand-set blend,
 artifacts/meta.json).
+Two complete model sets answer and their average is sent (share of the second one: artifacts_f/share, else one half): artifacts/ reads a combined change as one block, artifacts_f/ reads
+every action inside it (features_f.py). If the second set cannot run, the first one answers alone.
 Small campaigns (fewer than 3 conversions expected): a count bet on the conversions forecast where it pays
 (artifacts/countbet), else no conversions forecast; campaign pauses always get one (measured on the whole account).
 No network, deterministic, streams in small batches. Any episode that fails feature building gets a safe fallback
@@ -23,6 +25,7 @@ import numpy as np  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from features import episode_features  # noqa: E402
+from features_f import features_f, key_of  # noqa: E402
 from features_x import extra_features  # noqa: E402
 from nnp import Nets  # noqa: E402
 from season import calendar, put_back  # noqa: E402
@@ -57,6 +60,38 @@ try:
     NETS = Nets(os.path.join(ART, "nets"))
 except Exception:  # noqa: BLE001
     NETS = None  # trees alone
+
+
+class View:
+    """A second complete model set (trees, nets, combining net) in the layout of artifacts/."""
+
+    def __init__(self, d):
+        meta = json.load(open(os.path.join(d, "meta.json")))
+
+        def ld(path):
+            return lgb.Booster(model_file=os.path.join(d, path))
+
+        self.feat = meta["features"]
+        self.h = self.feat.index("horizon")
+        self.plain = {(m, q): ld(f"plain/{m}_q{q}.txt") for m in METRICS for q in QS}
+        self.norm = [{(m, q): ld(f"norm_{v}/{m}_q{q}.txt") for m in METRICS for q in QS} for v in meta["variants"]]
+        self.goal, self.sign = ld("goal600.txt"), ld("sign.txt")
+        self.nets = Nets(os.path.join(d, "nets"))
+        f = os.path.join(d, "share")
+        self.share = float(open(f).read()) if os.path.exists(f) else 0.5
+        if not 0.0 <= self.share <= 1.0:
+            raise ValueError("share")
+
+    def trees(self, X):
+        P = {k: b.predict(X, num_threads=1) for k, b in self.plain.items()}
+        NV = {k: np.stack([nv[k].predict(X, num_threads=1) for nv in self.norm]) for k in self.plain}
+        return P, NV, self.goal.predict(X, num_threads=1), self.sign.predict(X, num_threads=1)
+
+
+try:
+    VIEW = View(os.environ.get("SN21_ART_F", os.path.join(HERE, "artifacts_f"))) if NETS is not None else None
+except Exception:  # noqa: BLE001
+    VIEW = None  # first model set alone
 PZ = META.get("pause") or {}
 CAL = META.get("calendar") or {}
 
@@ -323,18 +358,37 @@ def tree_outputs(X):
     return P, NV, GOAL.predict(X, num_threads=1), SIGN.predict(X, num_threads=1)
 
 
-def combined(tr, n, XN, S, wd, small, pause):
-    """All models together; rows of the trees are n episodes x (7, 14, 28)."""
+def combined(nets, tr, n, XN, S, wd, small, pause):
+    """All models of one set together; rows of the trees are n episodes x (7, 14, 28)."""
     P, NV, g, sp = tr
     tP = np.stack([np.stack([P[(m, q)] for q in QS], 1) for m in METRICS], 1).reshape(n, 3, 3, 3)
     tV = np.stack([np.stack([NV[(m, q)] for q in QS], -1) for m in METRICS], -2)  # variants x rows x metrics x 3
     tV = np.moveaxis(tV, 0, 1).reshape(n, 3, -1, 3, 3)
     goal = (P[(METRICS[2], 50)] + g).reshape(n, 3)
     XN = XN.astype(np.float32)
-    A = NETS.combine(tP, tV, goal, sp.reshape(n, 3, 3), NETS.nets_out(XN, S, wd), XN[:, NETS.ridx], small, pause)
+    return nets.combine(tP, tV, goal, sp.reshape(n, 3, 3), nets.nets_out(XN, S, wd), XN[:, nets.ridx], small, pause)
+
+
+def finish(A):
     m = A[..., 2, 1]  # a flat efficiency guess pays only when the truth is flat
     A[..., 2, 1] = np.where(np.abs(m) < 0.0055, np.where(m >= 0, 0.006, -0.006), m)
     return np.clip(np.sort(A, -1), -1.0, 4.0)
+
+
+def _num(v):
+    return float("nan") if v is None else float(v)
+
+
+def second(fe, S, wd, small, pause):
+    """Answers of the second model set, n x 3 horizons x 3 metrics x 3 (blank rows where its features are missing)."""
+    out = np.full((len(fe), 3, 3, 3), np.nan)
+    sel = np.array([k for k, f in enumerate(fe) if f is not None], dtype=int)
+    if len(sel):
+        X = np.repeat(np.array([[_num(fe[k].get(c)) for c in VIEW.feat] for k in sel], dtype=np.float64), 3, 0)
+        X[:, VIEW.h] = np.tile(np.array(BASE_H, dtype=np.float64), len(sel))
+        XN = np.array([[_num(fe[k].get(c)) for c in VIEW.nets.cols] for k in sel])
+        out[sel] = combined(VIEW.nets, VIEW.trees(X), len(sel), XN, S[sel], wd[sel], small[sel], pause[sel])
+    return out
 
 
 def predict_matrix(X, tr=None):
@@ -377,7 +431,7 @@ def predict_matrix(X, tr=None):
 
 def flush(batch, out):
     rows, own = [], []
-    for i, (ep, hs, feats, rate, _sfe, _pause, _ser, _shr, _cal, _bas) in enumerate(batch):
+    for i, (ep, hs, feats, rate, _sfe, _pause, _ser, _shr, _cal, _bas, _f2) in enumerate(batch):
         if feats is None:
             continue
         base = [float(feats.get(f, float("nan"))) for f in FEAT]
@@ -405,8 +459,16 @@ def flush(batch, out):
                                     for c in NETS.cols] for b in bi])
                     E = np.array([[(b[3] * h if b[3] is not None else np.nan) for h in BASE_H] for b in bi], dtype=np.float64)
                     small = np.where(np.isnan(E) | (E < SMALL_E_MAX), 1.0, 0.0)
-                    R = combined(sub, len(ok), XN, np.stack([b[6][0] for b in bi]), np.array([b[6][1] for b in bi]), small,
-                                 np.array([bool(b[5]) for b in bi]))
+                    ser, wd, pz = np.stack([b[6][0] for b in bi]), np.array([b[6][1] for b in bi]), np.array([bool(b[5]) for b in bi])
+                    R = combined(NETS, sub, len(ok), XN, ser, wd, small, pz)
+                    if VIEW is not None:
+                        try:
+                            R2 = second([b[10] for b in bi], ser, wd, small, pz)
+                            g2 = np.isfinite(R2).all(axis=(1, 2, 3))
+                            R[g2] = (1.0 - VIEW.share) * R[g2] + VIEW.share * R2[g2]
+                        except Exception:  # noqa: BLE001
+                            pass
+                    R = finish(R)
                     good = np.isfinite(R).all(axis=(1, 2, 3))
                     A[sel[good]] = R[good]
                 except Exception:  # noqa: BLE001
@@ -422,10 +484,10 @@ def flush(batch, out):
                     got[(i, h)] = t
         except Exception:  # noqa: BLE001
             got = {}
-    small = [(i, h) for i, (ep, hs, feats, rate, sfe, pause, _s, _p, _c, _b) in enumerate(batch) for h in hs
+    small = [(i, h) for i, (ep, hs, feats, rate, sfe, pause, _s, _p, _c, _b, _f) in enumerate(batch) for h in hs
              if rate is not None and 0.0 < rate * h < SMALL_E_MAX and not pause and sfe is not None]
     bets = dict(zip(small, count_bets([(h, batch[i][4], batch[i][8].get(h, (1.0, 1.0))[1]) for i, h in small])))
-    for i, (ep, hs, feats, rate, sfe, pause, _ser, _shr, _cal, _bas) in enumerate(batch):
+    for i, (ep, hs, feats, rate, sfe, pause, _ser, _shr, _cal, _bas, _f2) in enumerate(batch):
         hz = {}
         for h in hs:
             trios = got.get((i, h))
@@ -463,7 +525,8 @@ def main():
             continue
         if not isinstance(ep, dict) or ep.get("episode_id") is None:
             continue
-        ep = rekey_budget(ep)
+        ep0, ep = ep, rekey_budget(ep)
+        rekeyed = ep is not ep0
         try:
             hs = horizons_of(ep)
         except Exception:  # noqa: BLE001
@@ -473,10 +536,12 @@ def main():
             ep, cal = calendar(raw, float(CAL.get("strength", 0.0)), hs)
         except Exception:  # noqa: BLE001
             ep, cal = raw, {}
+        extra = {}
         try:
             feats = episode_features(ep)
             try:
-                feats.update(extra_features(ep))
+                extra = extra_features(ep)
+                feats.update(extra)
             except Exception:  # noqa: BLE001
                 pass
         except Exception:  # noqa: BLE001
@@ -486,11 +551,19 @@ def main():
         except Exception:  # noqa: BLE001
             ser = None
         pz = is_pause(ep)
+        feats2 = None
+        if VIEW is not None and feats is not None and ser is not None and not pz:
+            try:
+                tk = key_of(ep0)
+                own = dict(episode_features(dict(ep, transition_key=tk)), **extra) if rekeyed else feats
+                feats2 = features_f(ep, tk, own)
+            except Exception:  # noqa: BLE001
+                feats2 = None
         st = ((ep.get("payload") if isinstance(ep.get("payload"), dict) else ep).get("account_state") or {})
         basis = (st.get("goal_basis") or {}).get("basis") if isinstance(st, dict) else None
         # the operator counts expected conversions on the days as they were (raw), not on the holiday-free series
         batch.append(({"episode_id": raw.get("episode_id")}, hs, feats, small_rate(raw), small_feats(raw), pz, ser,
-                      pause_shares(raw) if pz else None, cal, basis))
+                      pause_shares(raw) if pz else None, cal, basis, feats2))
         if len(batch) >= BATCH:
             flush(batch, out)
             batch = []
