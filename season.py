@@ -124,6 +124,12 @@ def clean_context(p, p2, fp):
         p2["action_bundle"] = dict(ab, change_context=dict(cc, account=dict(ac, campaigns=out)))
 
 
+def pause_led(ep, p):
+    """True for a campaign pause: its result is measured on the whole account (same test as is_pause in predict.py)."""
+    tk = ep.get("transition_key") or ((p.get("action_bundle") or {}).get("bundle_summary") or {}).get("transition_key")
+    return str(tk or "").startswith("CAMPAIGN_PAUSE")
+
+
 def calendar(ep, strength, horizons):
     """-> (episode with the holiday taken out of the series, {h: (spend ratio, conversions ratio)}); (ep, {}) when no holiday day is near."""
     p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
@@ -143,12 +149,15 @@ def calendar(ep, strength, horizons):
     tot = {k: [sum(float(c[k][i] or 0) for c in cs if len(c.get(k) or []) == n) for i in range(n)] for k in ("cost_micros", "impressions")}
     s = own_size(tot["cost_micros"], [x > 0 for x in tot["impressions"]], pre, tab, START.get(str(ccy or "").upper(), strength))
     dw = day_weights(tot["cost_micros"], pre, tab)
+    whole = pause_led(ep, p)  # a pause is measured on the whole account: every day counts, the paused campaign's own off days do not matter
+    if whole:
+        dw = None
     fp = factors(ccy, ver, pre, s)
     on = [x > 0 for x in tot["impressions"]]
-    b = [x for x, q in zip(fp[-28:], on[-28:]) if q] or fp[-28:]  # the official base counts only days with ads
+    b = [x for x, q in zip(fp[-28:], on[-28:]) if q or whole] or fp[-28:]  # the official base counts only days with ads
     mc, mv = sum(x[0] for x in b) / len(b), sum(x[1] for x in b) / len(b)
     seen = [on[i] for i in range(n) if tab[i][0] < 0.7 and (not dw or dw[pre[i] % 7] > 0)]
-    off = seen.count(False) / (len(seen) + 1.0)
+    off = 0.0 if whole else seen.count(False) / (len(seen) + 1.0)
     R = {}
     for h in horizons:
         q = factors(ccy, ver, range(we + 1, we + 1 + int(h)), s)
