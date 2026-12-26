@@ -2,6 +2,8 @@
 
 Sizes come from the 12-month index the episodes carry (2,233 campaigns, 1,162 accounts, winter 2025/26, by currency, against
 each group's own trend); the day shape follows the public-holiday drops seen in the daily series. Applied below full strength.
+Accounts differ a lot (some close, some do not notice the holiday), so the size is read from the account's own holiday days as soon
+as they are in the daily series; until then the country's average size is assumed.
 Use: take the holiday out of the series the models read, then put the holiday days of the result window back in.
 """
 from datetime import date, timedelta
@@ -45,10 +47,88 @@ def factors(ccy, vertical, days, strength):
     return out
 
 
+TAU, SHIFT = 0.4, 0.25  # prior spread of the account's holiday size, and of a level change that began with the holiday
+START = {"GBP": 0.6}  # start size where last winter's December was deeper than the common strength
+
+
+def weekday_level(vals, use, days):
+    """{weekday: normal level}, drawn a little to the overall mean."""
+    m = sum(vals[i] for i in use) / len(use)
+    out = {}
+    for w in range(7):
+        x = [vals[i] for i in use if days[i] % 7 == w]
+        out[w] = (sum(x) + m) / (len(x) + 1.0)
+    return out
+
+
+def own_size(vals, act, days, tab, s0):
+    """The account's own holiday size (1 = the full country table) from the holiday days already in its daily spend.
+    The drop of each holiday day is read as size * table drop + a level change; both have priors, so the day pattern tells them apart."""
+    n = len(vals)
+    hol = [i for i in range(n) if tab[i][0] < 0.97 and act[i]]
+    nor = [i for i in range(max(0, n - 49), n) if tab[i][0] > 0.985 and act[i]]
+    if not hol or len(nor) < 10 or sum(vals[i] for i in nor) <= 0:
+        return s0
+    dow = weekday_level(vals, nor, days)
+    rec = nor[-10:]
+    lev = sum(vals[i] for i in rec) / max(sum(dow[days[i] % 7] for i in rec), 1e-9)
+    lev = min(max(lev, 0.3), 3.0) ** 0.6
+    norm = [dow[d % 7] * lev for d in days]
+    res = [vals[i] / norm[i] - 1.0 for i in nor[-28:] if norm[i] > 0]
+    var = min(max(sum(x * x for x in res) / max(len(res), 1), 0.01), 1.0)
+    g = [(1.0 - tab[i][0], 1.0 - min(vals[i] / norm[i], 2.5)) for i in hol if norm[i] > 0]
+    if not g:
+        return s0
+    a11 = sum(x * x for x, _ in g) / var + 1.0 / TAU ** 2
+    a12 = sum(x for x, _ in g) / var
+    a22 = len(g) / var + 1.0 / SHIFT ** 2
+    r1, r2 = sum(x * y for x, y in g) / var + s0 / TAU ** 2, sum(y for _, y in g) / var
+    return min(max((r1 * a22 - r2 * a12) / (a11 * a22 - a12 * a12), -0.3), 1.45)
+
+
+def day_weights(cost, days, tab):
+    """Normal spend per weekday: how much each day counts in the result's average (0 = no ads that weekday). None when thin."""
+    n = len(cost)
+    nor = [i for i in range(max(0, n - 49), n) if tab[i][0] > 0.985]
+    if len(nor) < 14 or sum(cost[i] for i in nor) <= 0:
+        return None
+    m = sum(cost[i] for i in nor) / len(nor)
+    out = {}
+    for w in range(7):
+        x = [cost[i] for i in nor if days[i] % 7 == w]
+        out[w] = (sum(x) + (0.5 * m if any(v > 0 for v in x) else 0.0)) / (len(x) + 0.5) if x else m
+    return out
+
+
+def clean_context(p, p2, fp):
+    """The ready-made fields that follow the daily spend (week over week, weekly spend index) without the holiday."""
+    n = len(fp)
+    md = p.get("episode_metadata") or {}
+    env = md.get("environmental_context")
+    if isinstance(env, dict) and isinstance(env.get("week_over_week_delta"), (int, float)):
+        w1, w2 = sum(x[0] for x in fp[-7:]) / 7, sum(x[0] for x in fp[-14:-7]) / 7
+        p2["episode_metadata"] = dict(md, environmental_context=dict(env, week_over_week_delta=(1 + env["week_over_week_delta"]) * w2 / w1 - 1))
+    ab = p.get("action_bundle") or {}
+    cc = ab.get("change_context") or {}
+    ac = cc.get("account") or {}
+    out = []
+    for c in ac.get("campaigns") or []:
+        w = c.get("weekly_cost_index")
+        if c.get("touched") and isinstance(w, list) and 4 <= len(w) <= n // 7:
+            fw = [sum(x[0] for x in fp[n - 7 * (len(w) - q):n - 7 * (len(w) - q) + 7]) / 7 for q in range(len(w))]
+            g = [float(x or 0) / f for x, f in zip(w, fw)]
+            m0, m1 = sum(float(x or 0) for x in w), sum(g)
+            c = dict(c, weekly_cost_index=[x * m0 / m1 for x in g] if m1 > 0 else w)
+        out.append(c)
+    if out:
+        p2["action_bundle"] = dict(ab, change_context=dict(cc, account=dict(ac, campaigns=out)))
+
+
 def calendar(ep, strength, horizons):
     """-> (episode with the holiday taken out of the series, {h: (spend ratio, conversions ratio)}); (ep, {}) when no holiday day is near."""
     p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
-    di = p.get("date_index") or (p.get("pre_window") or {}).get("date_index") or []
+    pw = p.get("pre_window") or {}
+    di = p.get("date_index") or pw.get("date_index") or []
     if not di or strength <= 0:
         return ep, {}
     pre = [date.fromisoformat(str(x)[:10]).toordinal() for x in di]
@@ -57,18 +137,32 @@ def calendar(ep, strength, horizons):
     st = p.get("account_state") or {}
     ccy = st.get("currency_code")
     ver = ((p.get("account_profile") or {}).get("vertical") or {}).get("top_level")
-    fp = factors(ccy, ver, pre, strength)
-    R = {}
-    b = fp[-28:]
+    n = len(pre)
+    tab = factors(ccy, ver, pre, 1.0)
+    cs = list((pw.get("campaigns") or {}).values())
+    tot = {k: [sum(float(c[k][i] or 0) for c in cs if len(c.get(k) or []) == n) for i in range(n)] for k in ("cost_micros", "impressions")}
+    s = own_size(tot["cost_micros"], [x > 0 for x in tot["impressions"]], pre, tab, START.get(str(ccy or "").upper(), strength))
+    dw = day_weights(tot["cost_micros"], pre, tab)
+    fp = factors(ccy, ver, pre, s)
+    on = [x > 0 for x in tot["impressions"]]
+    b = [x for x, q in zip(fp[-28:], on[-28:]) if q] or fp[-28:]  # the official base counts only days with ads
     mc, mv = sum(x[0] for x in b) / len(b), sum(x[1] for x in b) / len(b)
+    seen = [on[i] for i in range(n) if tab[i][0] < 0.7 and (not dw or dw[pre[i] % 7] > 0)]
+    off = seen.count(False) / (len(seen) + 1.0)
+    R = {}
     for h in horizons:
-        q = factors(ccy, ver, range(we + 1, we + 1 + int(h)), strength)
-        rc, rv = sum(x[0] for x in q) / len(q) / mc, sum(x[1] for x in q) / len(q) / mv
+        q = factors(ccy, ver, range(we + 1, we + 1 + int(h)), s)
+        z = [dw[(we + 1 + i) % 7] for i in range(len(q))] if dw else []
+        if sum(z) <= 0:
+            z = [1.0] * len(q)
+        if off > 0:
+            t = factors(ccy, ver, range(we + 1, we + 1 + int(h)), 1.0)
+            z = [w * (1.0 - off) if x[0] < 0.7 else w for w, x in zip(z, t)]
+        rc, rv = sum(w * x[0] for w, x in zip(z, q)) / sum(z) / mc, sum(w * x[1] for w, x in zip(z, q)) / sum(z) / mv
         if abs(rc - 1) > 1e-9 or abs(rv - 1) > 1e-9:
             R[h] = (rc, rv)
     if all(x == (1.0, 1.0) for x in fp):
         return ep, R
-    pw = p.get("pre_window") or {}
     camps = {}
     for cid, c in (pw.get("campaigns") or {}).items():
         c2 = dict(c)
@@ -79,6 +173,7 @@ def calendar(ep, strength, horizons):
         camps[cid] = c2
     p2 = dict(p)
     p2["pre_window"] = dict(pw, campaigns=camps)
+    clean_context(p, p2, fp)
     if p is ep:
         return p2, R
     return dict(ep, payload=p2), R
@@ -92,5 +187,6 @@ def put_back(t, r, basis, widen):
     for m, v in t.items():
         w = widen * abs(1 - f[m])
         lo, mid, hi = [(1 + x) * f[m] - 1 for x in v]
-        out[m] = [max(lo - w, -1.0), max(mid, -1.0), min(hi + w, 4.0)]
+        mid = max(mid, -1.0)
+        out[m] = [max(lo - w, -1.0), mid, max(min(hi + w, 4.0), mid)]
     return out

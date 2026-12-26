@@ -352,8 +352,8 @@
   "note": "mix/width tuned on 605 real account-level pause results (held-out days +0.010 over the plain trees); e/lo/hi from real spend shares + the real result spread"
  },
  "calendar": {
-  "strength": 0.7,
-  "widen": 0.2,
+  "strength": 0.45,
+  "widen": 0.35,
   "note": "season.py"
  }
 }
