@@ -298,7 +298,7 @@
  },
  "calendar": {
   "strength": 0.7,
-  "widen": 0.2,
+  "widen": 0.35,
   "note": "season.py"
  }
 }
