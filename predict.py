@@ -5,6 +5,8 @@ small net that combines them under the same score. If the nets cannot run, the t
 artifacts/meta.json).
 Two complete model sets answer and their average is sent (share of the second one: artifacts_f/share, else one half): artifacts/ reads a combined change as one block, artifacts_f/ reads
 every action inside it (features_f.py). If the second set cannot run, the first one answers alone.
+With a file artifacts_f/answers_alone the second set answers by itself and the first one is only the safety net.
+artifacts_f/month holds one more tree family that also knows where the change lies in the calendar month (month.py).
 Small campaigns (fewer than 3 conversions expected): a count bet on the conversions forecast where it pays
 (artifacts/countbet), else no conversions forecast; campaign pauses always get one (measured on the whole account).
 No network, deterministic, streams in small batches. Any episode that fails feature building gets a safe fallback
@@ -27,6 +29,7 @@ sys.path.insert(0, HERE)
 from features import episode_features  # noqa: E402
 from features_f import features_f, key_of  # noqa: E402
 from features_x import extra_features  # noqa: E402
+from month import month_inputs  # noqa: E402
 from nnp import Nets  # noqa: E402
 from season import calendar, put_back  # noqa: E402
 
@@ -62,6 +65,29 @@ except Exception:  # noqa: BLE001
     NETS = None  # trees alone
 
 
+class Month:
+    """Trees with eight more inputs: the place of the change in the calendar month (month.py)."""
+
+    def __init__(self, d):
+        meta = json.load(open(os.path.join(d, "meta.json")))
+        self.feat, self.curve = meta["features"], meta["curve"]
+        self.trees = {(m, q): lgb.Booster(model_file=os.path.join(d, f"{m}_q{q}.txt")) for m in METRICS for q in QS}
+
+    def answers(self, fe, S, we):
+        """n x 3 horizons x 3 metrics x 3; blank where the inputs of an episode are missing"""
+        out = np.full((len(fe), 3, 3, 3), np.nan)
+        sel = [k for k, f in enumerate(fe) if f is not None and we[k] is not None]
+        if sel:
+            X = np.full((len(sel) * 3, len(self.feat)), np.nan)  # horizon, the inputs of the second set, eight month inputs
+            X[:, 0] = np.tile(np.array(BASE_H, dtype=np.float64), len(sel))
+            X[:, 1:-8] = np.repeat(np.array([[_num(fe[k].get(c)) for c in self.feat[1:-8]] for k in sel], dtype=np.float64), 3, 0)
+            X[:, -8:] = np.concatenate([month_inputs(S[k][:, 0], we[k], self.curve) for k in sel])
+            X = X.astype(np.float32)
+            P = np.stack([np.stack([self.trees[(m, q)].predict(X, num_threads=1) for q in QS], 1) for m in METRICS], 1)
+            out[sel] = np.sort(P.reshape(len(sel), 3, 3, 3), -1)
+        return out
+
+
 class View:
     """A second complete model set (trees, nets, combining net) in the layout of artifacts/."""
 
@@ -78,9 +104,10 @@ class View:
         self.goal, self.sign = ld("goal600.txt"), ld("sign.txt")
         self.nets = Nets(os.path.join(d, "nets"))
         f = os.path.join(d, "share")
-        self.share = float(open(f).read()) if os.path.exists(f) else 0.5
+        self.share = 1.0 if os.path.exists(os.path.join(d, "answers_alone")) else float(open(f).read()) if os.path.exists(f) else 0.5
         if not 0.0 <= self.share <= 1.0:
             raise ValueError("share")
+        self.month = Month(os.path.join(d, "month")) if os.path.isdir(os.path.join(d, "month")) else None
 
     def trees(self, X):
         P = {k: b.predict(X, num_threads=1) for k, b in self.plain.items()}
@@ -184,6 +211,14 @@ try:
     CB_EMAX = float(CB_META.get("e_max_bet", 3.0))
 except Exception:  # noqa: BLE001
     CB_META = None  # no count models: leave the conversions forecast out on every small result
+# bar.txt: expected cost score of OUR answer on this very row (a count bet takes half of the entry, so it has to beat
+# that number, not an average); bar.json: its inputs and the correction of the expected count score per time span.
+try:
+    CB_BAR = json.load(open(os.path.join(CB_DIR, "bar.json")))
+    CB_BAR_M = lgb.Booster(model_file=os.path.join(CB_DIR, "bar.txt"))
+    assert CB_BAR_M.num_feature() == 13 + len(CB_BAR["cols"])
+except Exception:  # noqa: BLE001
+    CB_BAR = None  # one fixed bar per time span (countbet/meta.json)
 
 
 def small_feats(ep):
@@ -240,9 +275,32 @@ def _cscore(r, p50):
     return np.where(tot == 0, 0.5, d1 / np.where(tot == 0, 1.0, tot))
 
 
-def count_bets(rows):
+def row_bars(R, E, fe):
+    """Expected cost score of our answers R (tasks x 3 time spans x 3 numbers x 3) on the small rows -> tasks x 3 (nan = no bar)."""
+    out = np.full(E.shape, np.nan)
+    k, j = np.where((E > 0) & (E < SMALL_E_MAX) & np.isfinite(R).all(axis=(2, 3)))
+    if CB_BAR is None or not len(k):
+        return out
+    a = R[k, j].reshape(len(k), 9)
+    x = np.array([[_num(fe[i].get(c)) if fe[i] is not None else np.nan for c in CB_BAR["cols"]] for i in k], dtype=np.float64)
+    X = np.column_stack([a, a[:, 2] - a[:, 0], np.abs(a[:, 1]), np.array(BASE_H, dtype=np.float64)[j], E[k, j], x]).astype(np.float32)
+    out[k, j] = CB_BAR_M.predict(X, num_threads=1)
+    return out
+
+
+def over_bar(h, best, bar, e):
+    """Send the count bet? The expected count score, corrected per time span, against the expected cost score of the row."""
+    c = CB_BAR["cal"].get(str(int(h)))
+    if c is None or not np.isfinite(best) or not e < CB_BAR["e_max"]:
+        return False
+    x = min(max(float(best), CB_BAR["clip"][0]), CB_BAR["clip"][1])
+    return c[0] + c[1] * x + c[2] * max(x - CB_BAR["knee"], 0.0) > bar + CB_BAR["margin"]
+
+
+def count_bets(rows, bars=None):
     """rows: [(h, small_feats, kept)] of small results -> p50 to send for each, or None = leave the conversions forecast out.
-    kept = share of normal conversions in the result window (holiday calendar): the models see the lower expected level."""
+    kept = share of normal conversions in the result window (holiday calendar): the models see the lower expected level.
+    bars = expected cost score of our own answer on each row (nan = unknown: the fixed bar per time span decides)."""
     if CB_META is None or not rows:
         return [None] * len(rows)
     try:
@@ -262,6 +320,8 @@ def count_bets(rows):
             m, s = CB_MARGIN.get(int(h)), CB_SHAT.get(int(h))
             ok = (m is not None and s is not None and np.isfinite(best[k]) and best[k] > s + m
                   and _fe["rate"] * h < CB_EMAX)
+            if CB_BAR is not None and bars is not None and np.isfinite(bars[k]):
+                ok = over_bar(h, best[k], float(bars[k]), _fe["rate"] * h)
             out.append(float(CB_GRID[jb[k]]) if ok else None)
         return out
     except Exception:  # noqa: BLE001
@@ -308,6 +368,16 @@ def series60(ep):
         ws = str((p.get("episode_metadata") or {}).get("action_window_start") or "")
         wd = (date.fromisoformat(ws[:10]).toordinal() - 1) % 7
     return S, wd
+
+
+def window_end(ep):
+    """Last day of the change window as an ordinal (None when it is not given)."""
+    try:
+        p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+        x = (p.get("episode_metadata") or {}).get("action_window_end") or (p.get("action_bundle") or {}).get("window_end")
+        return date.fromisoformat(str(x)[:10]).toordinal()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def pause_shares(ep):
@@ -358,7 +428,7 @@ def tree_outputs(X):
     return P, NV, GOAL.predict(X, num_threads=1), SIGN.predict(X, num_threads=1)
 
 
-def combined(nets, tr, n, XN, S, wd, small, pause):
+def combined(nets, tr, n, XN, S, wd, small, pause, extra=None):
     """All models of one set together; rows of the trees are n episodes x (7, 14, 28)."""
     P, NV, g, sp = tr
     tP = np.stack([np.stack([P[(m, q)] for q in QS], 1) for m in METRICS], 1).reshape(n, 3, 3, 3)
@@ -366,7 +436,7 @@ def combined(nets, tr, n, XN, S, wd, small, pause):
     tV = np.moveaxis(tV, 0, 1).reshape(n, 3, -1, 3, 3)
     goal = (P[(METRICS[2], 50)] + g).reshape(n, 3)
     XN = XN.astype(np.float32)
-    return nets.combine(tP, tV, goal, sp.reshape(n, 3, 3), nets.nets_out(XN, S, wd), XN[:, nets.ridx], small, pause)
+    return nets.combine(tP, tV, goal, sp.reshape(n, 3, 3), nets.nets_out(XN, S, wd), XN[:, nets.ridx], small, pause, extra)
 
 
 def finish(A):
@@ -379,7 +449,7 @@ def _num(v):
     return float("nan") if v is None else float(v)
 
 
-def second(fe, S, wd, small, pause):
+def second(fe, S, wd, small, pause, extra=None):
     """Answers of the second model set, n x 3 horizons x 3 metrics x 3 (blank rows where its features are missing)."""
     out = np.full((len(fe), 3, 3, 3), np.nan)
     sel = np.array([k for k, f in enumerate(fe) if f is not None], dtype=int)
@@ -387,7 +457,7 @@ def second(fe, S, wd, small, pause):
         X = np.repeat(np.array([[_num(fe[k].get(c)) for c in VIEW.feat] for k in sel], dtype=np.float64), 3, 0)
         X[:, VIEW.h] = np.tile(np.array(BASE_H, dtype=np.float64), len(sel))
         XN = np.array([[_num(fe[k].get(c)) for c in VIEW.nets.cols] for k in sel])
-        out[sel] = combined(VIEW.nets, VIEW.trees(X), len(sel), XN, S[sel], wd[sel], small[sel], pause[sel])
+        out[sel] = combined(VIEW.nets, VIEW.trees(X), len(sel), XN, S[sel], wd[sel], small[sel], pause[sel], None if extra is None else extra[sel])
     return out
 
 
@@ -440,7 +510,7 @@ def flush(batch, out):
             r[HIDX] = float(h)
             rows.append(r)
         own.append(i)
-    got = {}
+    got, bars = {}, {}
     if rows:
         try:
             X = np.array(rows, dtype=np.float64)
@@ -460,14 +530,25 @@ def flush(batch, out):
                     E = np.array([[(b[3] * h if b[3] is not None else np.nan) for h in BASE_H] for b in bi], dtype=np.float64)
                     small = np.where(np.isnan(E) | (E < SMALL_E_MAX), 1.0, 0.0)
                     ser, wd, pz = np.stack([b[6][0] for b in bi]), np.array([b[6][1] for b in bi]), np.array([bool(b[5]) for b in bi])
-                    R = combined(NETS, sub, len(ok), XN, ser, wd, small, pz)
+                    ext = None
+                    if VIEW is not None and VIEW.month is not None:
+                        try:
+                            ext = VIEW.month.answers([b[10] for b in bi], ser, [b[6][2] for b in bi])
+                        except Exception:  # noqa: BLE001
+                            ext = None  # the plain trees stand in (nnp.py)
+                    R = combined(NETS, sub, len(ok), XN, ser, wd, small, pz, ext)
                     if VIEW is not None:
                         try:
-                            R2 = second([b[10] for b in bi], ser, wd, small, pz)
+                            R2 = second([b[10] for b in bi], ser, wd, small, pz, ext)
                             g2 = np.isfinite(R2).all(axis=(1, 2, 3))
-                            R[g2] = (1.0 - VIEW.share) * R[g2] + VIEW.share * R2[g2]
+                            R[g2] = R2[g2] if VIEW.share == 1.0 else (1.0 - VIEW.share) * R[g2] + VIEW.share * R2[g2]
                         except Exception:  # noqa: BLE001
                             pass
+                    try:
+                        q = row_bars(np.sort(R, -1), E, [b[10] if b[10] is not None else b[2] for b in bi])
+                        bars = {(own[k], h): q[a, c] for a, k in enumerate(ok) for c, h in enumerate(BASE_H)}
+                    except Exception:  # noqa: BLE001
+                        bars = {}
                     R = finish(R)
                     good = np.isfinite(R).all(axis=(1, 2, 3))
                     A[sel[good]] = R[good]
@@ -483,10 +564,11 @@ def flush(batch, out):
                         t = put_back(t, batch[i][8][h], batch[i][9], CAL.get("widen", 0.0))
                     got[(i, h)] = t
         except Exception:  # noqa: BLE001
-            got = {}
+            got, bars = {}, {}
     small = [(i, h) for i, (ep, hs, feats, rate, sfe, pause, _s, _p, _c, _b, _f) in enumerate(batch) for h in hs
              if rate is not None and 0.0 < rate * h < SMALL_E_MAX and not pause and sfe is not None]
-    bets = dict(zip(small, count_bets([(h, batch[i][4], batch[i][8].get(h, (1.0, 1.0))[1]) for i, h in small])))
+    bets = dict(zip(small, count_bets([(h, batch[i][4], batch[i][8].get(h, (1.0, 1.0))[1]) for i, h in small],
+                                      [bars.get(x, float("nan")) for x in small])))
     for i, (ep, hs, feats, rate, sfe, pause, _ser, _shr, _cal, _bas, _f2) in enumerate(batch):
         hz = {}
         for h in hs:
@@ -547,7 +629,7 @@ def main():
         except Exception:  # noqa: BLE001
             feats = None
         try:
-            ser = series60(ep)
+            ser = series60(ep) + (window_end(ep),)
         except Exception:  # noqa: BLE001
             ser = None
         pz = is_pause(ep)
