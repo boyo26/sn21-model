@@ -71,6 +71,7 @@ class Nets:
             w = np.load(os.path.join(d, f"net{i:02d}.npz"))
             self.nets.append({k: w[k].astype(np.float64) for k in w.files})
         self.st = np.load(os.path.join(d, "stack.npz"))
+        self.wide = "extra" in self.st.files  # fitted with one more tree family (artifacts_f/month)
         self.ridx = [self.cols.index(c) for c in self.p["raw"]]
 
     @staticmethod
@@ -115,13 +116,17 @@ class Nets:
         x, c = self.transform(X, S, wd)
         return np.stack([self._net(w, x, c) for w in self.nets])
 
-    def combine(self, tP, NV, goal, sign, P, raw, small, pause):
-        """trees (n x 3 horizons x 3 metrics x q10/50/90) + nets -> final n x 3 x 3 x 3"""
+    def combine(self, tP, NV, goal, sign, P, raw, small, pause, extra=None):
+        """trees (n x 3 horizons x 3 metrics x q10/50/90) + nets -> final n x 3 x 3 x 3
+        extra: answers of the month trees, same shape as tP; where they are missing the plain trees stand in."""
         n = len(tP)
         tN = NV.mean(2)  # NV: n x 3 x variants x 3 x 3
         nm, ns = P.mean(0), P.std(0)
         init = np.sort(0.25 * tP + 0.25 * tN + 0.5 * nm, -1)
         X = np.concatenate([tP.reshape(n, 3, 9), tN.reshape(n, 3, 9), goal[..., None], sign, nm.reshape(n, 3, 9), ns.reshape(n, 3, 9), NV.reshape(n, 3, -1)], -1)
+        if self.wide:
+            xt = tP if extra is None else np.where(np.isfinite(extra).all(axis=(1, 2, 3), keepdims=True), extra, tP)
+            X = np.concatenate([X, xt.reshape(n, 3, 9)], -1)
         X = np.sign(X) * np.log1p(np.abs(X) * 3)
         r = np.nan_to_num(raw.astype(np.float64), nan=0.0)
         r = np.sign(r) * np.log1p(np.abs(r))
