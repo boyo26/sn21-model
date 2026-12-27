@@ -342,6 +342,40 @@ def horizons_of(ep):
     return out
 
 
+def ad_days(ep):
+    """Days with ads in a week after the change: campaigns that ran every day, or on the same weekdays in each of the last
+    four weeks, keep doing so. None for every other campaign (their number of days is not known beforehand)."""
+    try:
+        p = ep.get("payload") if isinstance(ep.get("payload"), dict) else ep
+        camps = (p.get("pre_window") or {}).get("campaigns") or {}
+        if not isinstance(camps, dict) or len(camps) != 1:
+            return None
+        on = [float(x or 0) > 0 for x in (next(iter(camps.values())).get("impressions") or [])][-28:]
+        if len(on) != 28 or any(on[i] != on[i + 7] for i in range(21)):
+            return None
+        return sum(on[:7]) or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+STEP_OUT = 0.0005  # the low and high number go a hair outside their step
+
+
+def whole_steps(t, h, rate, days):
+    """Conversions are counted: the measured result is round(k / N, 4) / rate - 1 with k = conversions in the h days after
+    the change, N = days with ads among them, rate = expected conversions per day. Moves the low, middle and high number
+    to the nearest result that can happen. Only where the conversions result is measured (3 or more expected)."""
+    try:
+        if not rate or not days or h % 7 or not rate * h >= SMALL_E_MAX:
+            return t
+        n = days * h / 7.0
+        v = [round(max(round((1.0 + x) * rate * n), 0) / n, 4) / rate - 1.0 for x in t[METRICS[1]]]
+        v = sorted((v[0] - STEP_OUT, v[1], v[2] + STEP_OUT))
+        return dict(t, **{METRICS[1]: [min(max(x, -1.0), 4.0) for x in v]}) if all(x == x for x in v) else t
+    except Exception:  # noqa: BLE001
+        return t
+
+
 def block(trios):
     b = {m: {"p10": round(t[0], 6), "p50": round(t[1], 6), "p90": round(t[2], 6)} for m, t in trios.items()}
     b["goal_miss_probability"] = 0.5
@@ -562,6 +596,8 @@ def flush(batch, out):
                         t = pause_adjust(t, h, batch[i][7])
                     if h in batch[i][8]:
                         t = put_back(t, batch[i][8][h], batch[i][9], CAL.get("widen", 0.0))
+                    if not batch[i][5]:
+                        t = whole_steps(t, h, batch[i][3], batch[i][0].get("ad_days"))
                     got[(i, h)] = t
         except Exception:  # noqa: BLE001
             got, bars = {}, {}
@@ -644,7 +680,7 @@ def main():
         st = ((ep.get("payload") if isinstance(ep.get("payload"), dict) else ep).get("account_state") or {})
         basis = (st.get("goal_basis") or {}).get("basis") if isinstance(st, dict) else None
         # the operator counts expected conversions on the days as they were (raw), not on the holiday-free series
-        batch.append(({"episode_id": raw.get("episode_id")}, hs, feats, small_rate(raw), small_feats(raw), pz, ser,
+        batch.append(({"episode_id": raw.get("episode_id"), "ad_days": ad_days(raw)}, hs, feats, small_rate(raw), small_feats(raw), pz, ser,
                       pause_shares(raw) if pz else None, cal, basis, feats2))
         if len(batch) >= BATCH:
             flush(batch, out)
