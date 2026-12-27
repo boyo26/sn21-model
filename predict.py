@@ -211,6 +211,14 @@ try:
     CB_EMAX = float(CB_META.get("e_max_bet", 3.0))
 except Exception:  # noqa: BLE001
     CB_META = None  # no count models: leave the conversions forecast out on every small result
+# bar.txt: expected cost score of OUR answer on this very row (a count bet takes half of the entry, so it has to beat
+# that number, not an average); bar.json: its inputs and the correction of the expected count score per time span.
+try:
+    CB_BAR = json.load(open(os.path.join(CB_DIR, "bar.json")))
+    CB_BAR_M = lgb.Booster(model_file=os.path.join(CB_DIR, "bar.txt"))
+    assert CB_BAR_M.num_feature() == 13 + len(CB_BAR["cols"])
+except Exception:  # noqa: BLE001
+    CB_BAR = None  # one fixed bar per time span (countbet/meta.json)
 
 
 def small_feats(ep):
@@ -267,9 +275,32 @@ def _cscore(r, p50):
     return np.where(tot == 0, 0.5, d1 / np.where(tot == 0, 1.0, tot))
 
 
-def count_bets(rows):
+def row_bars(R, E, fe):
+    """Expected cost score of our answers R (tasks x 3 time spans x 3 numbers x 3) on the small rows -> tasks x 3 (nan = no bar)."""
+    out = np.full(E.shape, np.nan)
+    k, j = np.where((E > 0) & (E < SMALL_E_MAX) & np.isfinite(R).all(axis=(2, 3)))
+    if CB_BAR is None or not len(k):
+        return out
+    a = R[k, j].reshape(len(k), 9)
+    x = np.array([[_num(fe[i].get(c)) if fe[i] is not None else np.nan for c in CB_BAR["cols"]] for i in k], dtype=np.float64)
+    X = np.column_stack([a, a[:, 2] - a[:, 0], np.abs(a[:, 1]), np.array(BASE_H, dtype=np.float64)[j], E[k, j], x]).astype(np.float32)
+    out[k, j] = CB_BAR_M.predict(X, num_threads=1)
+    return out
+
+
+def over_bar(h, best, bar, e):
+    """Send the count bet? The expected count score, corrected per time span, against the expected cost score of the row."""
+    c = CB_BAR["cal"].get(str(int(h)))
+    if c is None or not np.isfinite(best) or not e < CB_BAR["e_max"]:
+        return False
+    x = min(max(float(best), CB_BAR["clip"][0]), CB_BAR["clip"][1])
+    return c[0] + c[1] * x + c[2] * max(x - CB_BAR["knee"], 0.0) > bar + CB_BAR["margin"]
+
+
+def count_bets(rows, bars=None):
     """rows: [(h, small_feats, kept)] of small results -> p50 to send for each, or None = leave the conversions forecast out.
-    kept = share of normal conversions in the result window (holiday calendar): the models see the lower expected level."""
+    kept = share of normal conversions in the result window (holiday calendar): the models see the lower expected level.
+    bars = expected cost score of our own answer on each row (nan = unknown: the fixed bar per time span decides)."""
     if CB_META is None or not rows:
         return [None] * len(rows)
     try:
@@ -289,6 +320,8 @@ def count_bets(rows):
             m, s = CB_MARGIN.get(int(h)), CB_SHAT.get(int(h))
             ok = (m is not None and s is not None and np.isfinite(best[k]) and best[k] > s + m
                   and _fe["rate"] * h < CB_EMAX)
+            if CB_BAR is not None and bars is not None and np.isfinite(bars[k]):
+                ok = over_bar(h, best[k], float(bars[k]), _fe["rate"] * h)
             out.append(float(CB_GRID[jb[k]]) if ok else None)
         return out
     except Exception:  # noqa: BLE001
@@ -477,7 +510,7 @@ def flush(batch, out):
             r[HIDX] = float(h)
             rows.append(r)
         own.append(i)
-    got = {}
+    got, bars = {}, {}
     if rows:
         try:
             X = np.array(rows, dtype=np.float64)
@@ -511,6 +544,11 @@ def flush(batch, out):
                             R[g2] = R2[g2] if VIEW.share == 1.0 else (1.0 - VIEW.share) * R[g2] + VIEW.share * R2[g2]
                         except Exception:  # noqa: BLE001
                             pass
+                    try:
+                        q = row_bars(np.sort(R, -1), E, [b[10] if b[10] is not None else b[2] for b in bi])
+                        bars = {(own[k], h): q[a, c] for a, k in enumerate(ok) for c, h in enumerate(BASE_H)}
+                    except Exception:  # noqa: BLE001
+                        bars = {}
                     R = finish(R)
                     good = np.isfinite(R).all(axis=(1, 2, 3))
                     A[sel[good]] = R[good]
@@ -526,10 +564,11 @@ def flush(batch, out):
                         t = put_back(t, batch[i][8][h], batch[i][9], CAL.get("widen", 0.0))
                     got[(i, h)] = t
         except Exception:  # noqa: BLE001
-            got = {}
+            got, bars = {}, {}
     small = [(i, h) for i, (ep, hs, feats, rate, sfe, pause, _s, _p, _c, _b, _f) in enumerate(batch) for h in hs
              if rate is not None and 0.0 < rate * h < SMALL_E_MAX and not pause and sfe is not None]
-    bets = dict(zip(small, count_bets([(h, batch[i][4], batch[i][8].get(h, (1.0, 1.0))[1]) for i, h in small])))
+    bets = dict(zip(small, count_bets([(h, batch[i][4], batch[i][8].get(h, (1.0, 1.0))[1]) for i, h in small],
+                                      [bars.get(x, float("nan")) for x in small])))
     for i, (ep, hs, feats, rate, sfe, pause, _ser, _shr, _cal, _bas, _f2) in enumerate(batch):
         hz = {}
         for h in hs:
