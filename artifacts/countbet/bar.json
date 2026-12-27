@@ -1,0 +1,90 @@
+{
+ "inputs": [
+  "p0_10",
+  "p0_50",
+  "p0_90",
+  "p1_10",
+  "p1_50",
+  "p1_90",
+  "p2_10",
+  "p2_50",
+  "p2_90",
+  "width",
+  "abs_mid",
+  "h",
+  "E",
+  "budget_log_ratio",
+  "cost_cv28",
+  "cost_zero28",
+  "budget_util7",
+  "budget_util28",
+  "cost_r7",
+  "cost_r3",
+  "cost_r1",
+  "conv_r7",
+  "clicks_r7",
+  "cost_log_b28",
+  "conv_log_b28",
+  "clicks_log_b28",
+  "impr_log_b28",
+  "x1_cost_swing_7",
+  "x1_cost_swing_14",
+  "x1_cost_swing_28",
+  "x1_cost_vs60_28",
+  "cost_zero7",
+  "camp_share_of_acct",
+  "tk_family",
+  "n_actions",
+  "cpa28"
+ ],
+ "cols": [
+  "budget_log_ratio",
+  "cost_cv28",
+  "cost_zero28",
+  "budget_util7",
+  "budget_util28",
+  "cost_r7",
+  "cost_r3",
+  "cost_r1",
+  "conv_r7",
+  "clicks_r7",
+  "cost_log_b28",
+  "conv_log_b28",
+  "clicks_log_b28",
+  "impr_log_b28",
+  "x1_cost_swing_7",
+  "x1_cost_swing_14",
+  "x1_cost_swing_28",
+  "x1_cost_vs60_28",
+  "cost_zero7",
+  "camp_share_of_acct",
+  "tk_family",
+  "n_actions",
+  "cpa28"
+ ],
+ "cal": {
+  "7": [
+   0.15104397642793238,
+   0.6967239313078419,
+   0.5476587852985937
+  ],
+  "14": [
+   0.16708509200040156,
+   0.6564943822866539,
+   0.9315186381558407
+  ]
+ },
+ "clip": [
+  0.5,
+  0.9
+ ],
+ "knee": 0.6,
+ "margin": 0.005,
+ "e_max": 2.0,
+ "rows": {
+  "v5": 18022,
+  "v8": 3989,
+  "v9": 5287
+ },
+ "note": "count bet only when the corrected expected count score beats the expected cost score of our own answer on this row by the margin (E < 2; 7 and 14 days)"
+}
